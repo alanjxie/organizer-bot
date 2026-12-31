@@ -603,6 +603,30 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("End time", self.click.response.send_message.call_args.args[0])
         self.assertEqual(len(self.db.entries(SCOPE, "c")), 3)
 
+    async def test_task_order_by_due_then_importance(self):
+        for name, priority, due in [
+            ("Undated low", "Low", ""), ("Later", "High", "01/01"),
+            ("First low", "Low", "12/31"), ("Medium", "Medium", "12/31"),
+            ("High", "High", "12/31"), ("Earlier", "Low", "12/30"),
+            ("Second low", "Low", "12/31"), ("Undated high", "High", ""),
+        ]:
+            self.db.add(SCOPE, "t", name, priority, TODAY, task("", due, TODAY))
+        expected = ["Earlier", "High", "Medium", "First low", "Second low",
+                    "Later", "Undated high", "Undated low"]
+        parts = (await self.command("/todo")).kwargs["view"].to_components()
+        labels = [row["components"][0]["label"].split(" · ")[0] for row in parts[1:-1]]
+        self.assertEqual(labels, [f"#{i}  {name}" for i, name in enumerate(expected, 1)])
+        await self.command("/tedit 4")
+        modal = self.click.response.send_modal.call_args.args[0]
+        self.assertEqual(modal.name_field.default, "First low")
+        await self.submit_task_edit(modal, ["Promoted", "", "12/31", ["High"], ["open"]])
+        self.assertIn("changed", (await self.command("/done 2")).args[0])
+        await self.command("/todo")
+        prompt = (await self.command("/tdel 2")).kwargs["view"]
+        self.assertEqual(prompt.row["name"], "Promoted")
+        await self.command("/done 2")
+        self.assertNotIn("Promoted", [r["name"] for r in self.db.entries(SCOPE, "t")])
+
     async def test_numbering_and_checkboxes(self):
         self.db.add(SCOPE, "c", "Study", "Low", TODAY, event(["Friday"], "11:00", "12:00", True))
         self.db.add(SCOPE, "t", "Later", "Low", TODAY, task("", ""))

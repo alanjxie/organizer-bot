@@ -160,8 +160,12 @@ class Store:
         with closing(self.connect()) as db, db:
             if refresh and kind == "t":
                 db.execute("DELETE FROM entries WHERE guild=? AND owner=? AND kind='t' AND checked=1", scope)
-            rows = db.execute("""SELECT * FROM entries WHERE guild=? AND owner=? AND kind=?
-                                 ORDER BY due IS NULL,due,start,id""", (*scope, kind)).fetchall()
+            order = "start, id" if kind == "c" else """
+                due IS NULL, due,
+                CASE priority WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END,
+                id"""
+            rows = db.execute("SELECT * FROM entries WHERE guild=? AND owner=? AND kind=? ORDER BY " + order,
+                              (*scope, kind)).fetchall()
 
             if kind == "c":
                 return [dict(row, skipped=json.loads(row["skipped"])) for row in rows]
