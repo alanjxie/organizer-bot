@@ -24,8 +24,13 @@ LOG = logging.getLogger("organizer")
 HELP = ("**Calendar**  `/cal` · `/cadd` · `/cedit` · `/cdel` · `/cclear`\n"
         "**Tasks**  `/todo` · `/tadd` · `/tedit` · `/tdel` · `/done` · `/tclear`\n"
         "With `/cadd`, pick a date, then choose Once or Repeat weekly. Jump to a date with `/cal date:06/15`.\n"
-        "🔴 High   🟡 Medium   🟢 Low  ·  Lists appear in this channel. Descriptions open privately.")
+        "🔴 High   🟡 Medium   🟢 Low  ·  Private by default. In servers, public:true shares one page of /cal or /todo without task descriptions.")
 TITLES = {"c": "event", "t": "task"}
+
+
+def personal_scope(interaction):
+    # Reuse the original DM namespace across all servers.
+    return (0, interaction.user.id)
 
 
 def safe(text):
@@ -47,22 +52,21 @@ def time_menu():
     return menu({f"{h:02}:00": clock_label(f"{h:02}:00") for h in range(24)})
 
 
-MINUTE_OPTIONS = {
-    f"{side}:{minutes:02}": f"{side} +{minutes} min"
-    for side in ("Start", "End") for minutes in range(5, 60, 5)
-}
+def minute_menu(side):
+    return d.ui.Select(
+        placeholder="On the hour",
+        options=[d.SelectOption(label=f"{side} +{m} min", value=f"{side}:{m:02}") for m in range(5, 60, 5)],
+        required=False, min_values=0, max_values=1,
+    )
 
 
-def precise_times(start, end, choices):
-    minutes = {}
-    for choice in choices:
-        if choice not in MINUTE_OPTIONS:
-            raise ValueError("Choose minutes in five-minute steps.")
-        side, value = choice.split(":")
-        if side in minutes:
-            raise ValueError("Choose at most one Start and one End minute value.")
-        minutes[side] = value
-    return start[:3] + minutes.get("Start", "00"), end[:3] + minutes.get("End", "00")
+def selected_time(hour, minutes):
+    for field in (hour, minutes):
+        if len(field.values) > 1 or any(v not in {o.value for o in field.options} for v in field.values):
+            raise ValueError("Choose one hour and at most one minute offset per time.")
+    if not hour.values:
+        raise ValueError("Choose both start and end hours.")
+    return hour.values[0][:3] + (minutes.values[0][-2:] if minutes.values else "00")
 
 
 class EntryForm(d.ui.Modal):
@@ -79,21 +83,20 @@ class EntryForm(d.ui.Modal):
             self.children[0].description = f"{weekday} is selected. Add more days if needed."
             self.start = time_menu()
             self.end = time_menu()
+            self.start_minutes = minute_menu("Start")
+            self.end_minutes = minute_menu("End")
             self.field("Start time", self.start)
+            self.field("Start minutes (optional)", self.start_minutes)
             self.field("End time", self.end)
-            self.minutes = d.ui.Select(
-                placeholder="Add minutes to Start, End, or both",
-                options=[d.SelectOption(label=label, value=value) for value, label in MINUTE_OPTIONS.items()],
-                required=False, min_values=0, max_values=2,
-            )
-            self.field("More specific? (optional)", self.minutes)
+            self.field("End minutes (optional)", self.end_minutes)
+            self.event_priority = setup.priority
         else:
             self.description = d.ui.TextInput(style=d.TextStyle.paragraph, required=False, max_length=850)
             self.due = d.ui.TextInput(placeholder="MM/DD", required=False, max_length=10)
             self.field("Description", self.description)
             self.field("Due date", self.due)
-        self.priority = menu({k: f"{v} {k}" for k, v in LEVELS.items()}, "Medium")
-        self.field("Importance", self.priority)
+            self.priority = menu({k: f"{v} {k}" for k, v in LEVELS.items()}, "Medium")
+            self.field("Importance", self.priority)
 
     def field(self, label, component):
         self.add_item(d.ui.Label(text=label, component=component))
@@ -105,14 +108,13 @@ class EntryForm(d.ui.Modal):
         try:
             today = interaction.client.today()
             anchor = today
-            priority = self.priority.values[0]
             if setup.kind == "c":
-                start, end = self.start.values[0], self.end.values[0]
-                if start not in {o.value for o in self.start.options} or end not in {o.value for o in self.end.options}:
-                    raise ValueError("Choose a listed start and end time.")
-                start, end = precise_times(start, end, self.minutes.values)
+                priority = self.event_priority
+                start = selected_time(self.start, self.start_minutes)
+                end = selected_time(self.end, self.end_minutes)
                 anchor, fields = schedule(self.days.values, self.first.isoformat(), start, end, self.weekly, today)
             else:
+                priority = self.priority.values[0]
                 fields = task(self.description.value, self.due.value, today)
         except (ValueError, IndexError) as exc:
             await interaction.response.send_message(f"{exc} Reopen the form to try again.", ephemeral=True)
@@ -152,12 +154,13 @@ class Setup:
     def __init__(self, scope, kind, name, all_days=False):
         self.scope, self.kind, self.name = scope, kind, name
         self.all_days = all_days
+        self.priority = "Medium"
         self.prompt = None
         self.saved = None
         self.lock = asyncio.Lock()
 
     async def interaction_check(self, interaction):
-        if (interaction.guild_id or 0, interaction.user.id) != self.scope:
+        if personal_scope(interaction) != self.scope:
             await interaction.response.send_message("Only the command author can use this form.", ephemeral=True)
             return False
         return True
@@ -208,6 +211,10 @@ class EventPicker(d.ui.View):
         if selected:
             for control in (self.previous, self.today, self.next_week, self.jump):
                 self.remove_item(control)
+            self.importance = menu({k: f"Importance · {v} {k}" for k, v in LEVELS.items()}, setup.priority)
+            self.importance.row = 0
+            self.importance.callback = self.set_priority
+            self.add_item(self.importance)
             days = "All seven days" if setup.all_days else DAYS[day.weekday()]
             self.content = f"**{name}** · {day:%B %d, %Y}\n{days} selected. Should this repeat?"
         else:
@@ -229,6 +236,16 @@ class EventPicker(d.ui.View):
             await interaction.response.send_message("Use the latest picker or run `/cadd` again.", ephemeral=True)
             return False
         return True
+
+    async def set_priority(self, interaction):
+        values = interaction.data.get("values", [])
+        if len(values) != 1 or values[0] not in LEVELS:
+            await interaction.response.send_message("Choose one importance level.", ephemeral=True)
+            return
+        self.setup.priority = values[0]
+        for option in self.importance.options:
+            option.default = option.value == self.setup.priority
+        await interaction.response.edit_message(view=self)
 
     async def show(self, interaction, day, *, selected=False):
         picker = EventPicker(self.setup, self.origin, day, selected=selected)
@@ -252,15 +269,15 @@ class EventPicker(d.ui.View):
     async def jump(self, interaction, button):
         await interaction.response.send_modal(JumpToDate(self))
 
-    @d.ui.button(label="Once", style=d.ButtonStyle.primary)
+    @d.ui.button(row=1, label="Once", style=d.ButtonStyle.primary)
     async def once(self, interaction, button):
         await interaction.response.send_modal(EntryForm(self.setup, first=self.day))
 
-    @d.ui.button(label="Repeat weekly", style=d.ButtonStyle.primary)
+    @d.ui.button(row=1, label="Repeat weekly", style=d.ButtonStyle.primary)
     async def weekly(self, interaction, button):
         await interaction.response.send_modal(EntryForm(self.setup, first=self.day, weekly=True))
 
-    @d.ui.button(label="Change date")
+    @d.ui.button(row=1, label="Change date")
     async def back(self, interaction, button):
         await self.show(interaction, self.day)
 
@@ -272,7 +289,7 @@ class EventPicker(d.ui.View):
                 pass
 
 
-def calendar_view(owner, rows, today, target=None, page=0):
+def calendar_view(owner, rows, today, target=None, page=0, shared=False):
     dates = week(rows, target or today)
     first, last = min(dates), max(dates)
     count = max(1, (max(map(len, dates.values())) + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -296,6 +313,8 @@ def calendar_view(owner, rows, today, target=None, page=0):
         notes = [f"{LEVELS[r['priority']]} {day:%a} {time_range(r)} · {safe(r['name'])}" for day, r in compact]
         view.add_item(d.ui.TextDisplay("\n".join(notes)[:3700]))
     view.add_item(d.ui.TextDisplay("-# W = weekly · /cadd · /cedit · /cdel"))
+    if shared:
+        return view, d.File(picture, filename="week.png")
     nav = d.ui.ActionRow()
     for label, offset, index in (("Prev Week", -7, 0), ("Refresh", 0, page), ("Next Week", 7, 0),
                                  ("More events", 0, (page+1) % count)):
@@ -364,7 +383,7 @@ class EntryChoice(d.ui.View):
 
 
 async def owns_entry(interaction, scope):
-    if (interaction.guild_id or 0, interaction.user.id) == scope:
+    if personal_scope(interaction) == scope:
         return True
     await interaction.response.send_message("Only the owner can change this entry.", ephemeral=True)
     return False
@@ -591,7 +610,7 @@ class ClearPrompt(d.ui.View):
         self.confirm.label = "Clear calendar" if kind == "c" else "Clear to-do list"
 
     async def interaction_check(self, interaction):
-        if (interaction.guild_id or 0, interaction.user.id) == self.scope and not self.is_finished():
+        if personal_scope(interaction) == self.scope and not self.is_finished():
             return True
         await interaction.response.send_message("Only the requester can confirm an active prompt.", ephemeral=True)
         return False
@@ -615,17 +634,21 @@ class ClearPrompt(d.ui.View):
             pass
 
 
-def board(kind, owner, rows, today, page=0):
+def board(kind, owner, rows, today, page=0, shared=False):
     # Stable IDs are routed by on_interaction, including after a restart.
     view = d.ui.LayoutView(timeout=1)
     count = max(1, (len(rows) + 7) // 8)
     page = min(page, count - 1)
     noun = "task" if len(rows) == 1 else "tasks"
-    view.add_item(d.ui.TextDisplay(f"### To do · {len(rows)} {noun}\n-# Click a title for details. Refresh removes checked tasks."))
+    hint = f"Shared snapshot · Page {page+1}/{count}" if shared else "Click a title for details. Refresh removes checked tasks."
+    view.add_item(d.ui.TextDisplay(f"### To do · {len(rows)} {noun}\n-# {hint}"))
     if not rows:
         view.add_item(d.ui.TextDisplay("No open tasks. Try `/tadd name:Write report`."))
     for number, r in enumerate(rows[page*8:page*8+8], page*8+1):
         due = " · Due " + due_label(r["due"], today) if r["due"] else ""
+        if shared:
+            view.add_item(d.ui.TextDisplay(f"{LEVELS[r['priority']]} #{number}  {safe(r['name'])}{due}"))
+            continue
         title = d.ui.Button(label=f"#{number}  {r['name']}{due}", emoji=LEVELS[r["priority"]],
                             custom_id=f"detail:{owner}:{r['id']}")
         checked = bool(r["checked"])
@@ -633,6 +656,8 @@ def board(kind, owner, rows, today, page=0):
                              style=d.ButtonStyle.success if checked else d.ButtonStyle.secondary,
                              custom_id=f"{'undo' if checked else 'check'}:{owner}:{r['id']}:{page}:task")
         view.add_item(d.ui.ActionRow(title, toggle))
+    if shared:
+        return view
     nav = d.ui.ActionRow()
     for label, target in (("Previous", page-1), (f"Refresh · {page+1}/{count}", page), ("Next", page+1)):
         if 0 <= target < count:
@@ -669,8 +694,11 @@ class Organizer(d.Client):
             await self.open_entry(interaction, "t", name)
 
         @self.tree.command(description="Show the current or selected Monday–Sunday week")
-        @d.app_commands.describe(date="Date in the week to show (MM/DD or YYYY-MM-DD)")
-        async def cal(interaction: d.Interaction, date: str = ""):
+        @d.app_commands.describe(date="Date in the week to show (MM/DD or YYYY-MM-DD)",
+                                 public="Share this calendar page with everyone in the channel (default private)",
+                                 page="Page to open or share (default 1)")
+        async def cal(interaction: d.Interaction, date: str = "", public: bool = False,
+                      page: d.app_commands.Range[int, 1] = 1):
             today = self.today()
             try:
                 target = parse_date(date, today) if date else today
@@ -679,17 +707,22 @@ class Organizer(d.Client):
             except ValueError as exc:
                 await interaction.response.send_message(str(exc), ephemeral=True)
                 return
-            await interaction.response.defer()
-            scope = interaction.guild_id or 0, interaction.user.id
-            view, file = await self.render(scope, "c", today, target=target)
+            server = interaction.guild_id is not None
+            await interaction.response.defer(ephemeral=server and not public)
+            scope = personal_scope(interaction)
+            view, file = await self.render(scope, "c", today, page-1, target=target, shared=server and public)
             post = await interaction.edit_original_response(view=view, attachments=[file])
-            await asyncio.to_thread(self.store.track, scope, interaction.channel_id, post.id, today)
+            if not server:
+                await asyncio.to_thread(self.store.track, scope, interaction.channel_id, post.id, today)
 
         @self.tree.command(description="Show your task list and remove checked tasks")
-        async def todo(interaction: d.Interaction):
-            scope = interaction.guild_id or 0, interaction.user.id
-            view = await self.render(scope, "t", self.today(), refresh=True)
-            await interaction.response.send_message(view=view)
+        @d.app_commands.describe(public="Share titles, priority and due dates in this channel (default private)",
+                                 page="Page to open or share (default 1)")
+        async def todo(interaction: d.Interaction, public: bool = False, page: d.app_commands.Range[int, 1] = 1):
+            server = interaction.guild_id is not None
+            view = await self.render(personal_scope(interaction), "t", self.today(), page-1,
+                                     refresh=True, shared=server and public)
+            await interaction.response.send_message(view=view, ephemeral=server and not public)
 
         @self.tree.command(description="Delete a calendar event by its full name")
         @d.app_commands.describe(name="Type part of an event name to see matches")
@@ -722,7 +755,7 @@ class Organizer(d.Client):
             return await suggestions(interaction, current, "t")
 
         async def suggestions(interaction, current, kind):
-            scope = interaction.guild_id or 0, interaction.user.id
+            scope = personal_scope(interaction)
             query = " ".join(current.split()).casefold()
             rows = await asyncio.to_thread(self.store.entries, scope, kind)
             matches = {}
@@ -768,7 +801,7 @@ class Organizer(d.Client):
         if not 1 <= len(name) <= 40:
             await interaction.response.send_message("Enter a name of 1–40 characters.", ephemeral=True)
             return
-        setup = Setup((interaction.guild_id or 0, interaction.user.id), kind, name, all_days)
+        setup = Setup(personal_scope(interaction), kind, name, all_days)
         if kind == "t":
             await interaction.response.send_modal(EntryForm(setup))
             return
@@ -801,12 +834,12 @@ class Organizer(d.Client):
     async def on_ready(self):
         LOG.info("Organizer connected as %s", self.user.id)
 
-    async def render(self, scope, kind, today, page=0, target=None, refresh=False):
+    async def render(self, scope, kind, today, page=0, target=None, refresh=False, shared=False):
         rows = await asyncio.to_thread(self.store.entries, scope, kind, refresh)
         if kind == "c":
-            return await asyncio.to_thread(calendar_view, scope[1], rows, today, target, page)
+            return await asyncio.to_thread(calendar_view, scope[1], rows, today, target, page, shared)
         self.displayed_tasks[scope] = [row["id"] for row in rows]
-        return board(kind, scope[1], rows, today, page)
+        return board(kind, scope[1], rows, today, page, shared)
 
     @tasks.loop(minutes=5)
     async def refresh(self):
@@ -831,8 +864,9 @@ class Organizer(d.Client):
         if not match:
             return
         kind, owner, value, page = match.groups()
-        scope = interaction.guild_id or 0, interaction.user.id
-        if int(owner) != scope[1]:
+        scope = personal_scope(interaction)
+        # Never update a pre-migration public message with private agenda data.
+        if int(owner) != scope[1] or (interaction.guild_id is not None and not interaction.message.flags.ephemeral):
             await interaction.response.send_message("Run your own /cal or /todo to use these controls.", ephemeral=True)
             return
         try:
@@ -861,11 +895,11 @@ class Organizer(d.Client):
             await failure(interaction)
 
     async def clear_prompt(self, interaction, kind):
-        scope = interaction.guild_id or 0, interaction.user.id
+        scope = personal_scope(interaction)
         send = interaction.response.send_message
         rows = await asyncio.to_thread(self.store.entries, scope, kind)
         if not rows:
-            await send("Your calendar is empty." if kind == "c" else "Your to-do list is empty.")
+            await send("Your calendar is empty." if kind == "c" else "Your to-do list is empty.", ephemeral=True)
             return
         prompt = ClearPrompt(scope, kind, rows)
         label = "calendar entries, including repeating events" if kind == "c" else "tasks, including checked tasks"
@@ -874,7 +908,7 @@ class Organizer(d.Client):
         prompt.message = await interaction.original_response()
 
     async def find_event(self, interaction, name, action, occurrence=""):
-        scope = interaction.guild_id or 0, interaction.user.id
+        scope = personal_scope(interaction)
         send = interaction.response.send_message
         try:
             target = parse_date(occurrence, self.today()) if occurrence else None
@@ -894,7 +928,7 @@ class Organizer(d.Client):
             await send(prompt.summary, view=prompt, ephemeral=True)
 
     async def find_task(self, interaction, name, number, action):
-        scope = interaction.guild_id or 0, interaction.user.id
+        scope = personal_scope(interaction)
         send = interaction.response.send_message
         key = " ".join(name.split()).casefold()
         if bool(key) == (number is not None):
@@ -928,7 +962,7 @@ class Organizer(d.Client):
             await send(prompt.summary, view=prompt, ephemeral=True)
         else:
             removed = await asyncio.to_thread(self.store.change_task, scope, row)
-            await send(f"Completed **{safe(row['name'])}**. Refresh your list." if removed else "Task changed or removed.")
+            await send(f"Completed **{safe(row['name'])}**. Refresh your list." if removed else "Task changed or removed.", ephemeral=True)
 
 
 if __name__ == "__main__":
@@ -936,5 +970,5 @@ if __name__ == "__main__":
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:
         raise SystemExit("Set DISCORD_TOKEN in .env first. See README.md.")
-    servers = os.getenv("SERVER_COMMANDS", "false").lower() == "true"
+    servers = os.getenv("SERVER_COMMANDS", "true").lower() == "true"
     Organizer(Store(ROOT / "agenda.sqlite3"), server_commands=servers).run(token)

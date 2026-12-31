@@ -1,6 +1,8 @@
 # Alan’s Organizer Bot
 
-A personal weekly calendar and task list. Direct messages are enabled by default. **MEANT FOR DMS AND PERSONAL USE ONLY**.
+A personal weekly calendar and task list. Each Discord account has one agenda across bot DMs and servers using the same database. Server replies are visible only to the caller by default. The bot host can read the local database.
+
+Use `/cal public:true` or `/todo public:true` to post a static page in a server channel. Review the private view first. Use `page:2` to share another page. Shared tasks include titles, importance and due dates. Descriptions stay private. Public posts remain visible until deleted.
 
 ## First run
 
@@ -14,6 +16,7 @@ A personal weekly calendar and task list. Direct messages are enabled by default
    chmod 600 .env
    ```
 
+3. Under **Installation**, enable **Guild Install** with `bot` and `applications.commands`. Invite the bot to the server. Allow View Channel, Send Messages and Attach Files where you want to share. Members need Use Application Commands. No privileged intents are needed. Server commands are enabled by default. Set `SERVER_COMMANDS=false` for DM-only registration.
 4. On the Bot page generate the bot token. Paste it **only** into the local `.env` after `DISCORD_TOKEN=`. Keep the file private. Event hours are stored and displayed as entered. The host computer’s date determines today and weekly rollover.
 5. Run tests and start the bot from this folder.
 
@@ -29,7 +32,7 @@ Open the bot profile from a shared personal server and choose Message. Type `/` 
 | Command | Expected result |
 | --- | --- |
 | `/help` | Show the main commands and priority colors. |
-| `/cadd name:Study group` | At **Date-specific event?**, choose **Yes** for a single date. Enter MM/DD, start time, end time and importance. Choose **No** for weekdays, times and importance. Select **Repeat weekly** alongside the days for recurring events. |
+| `/cadd name:Study group` | Pick a date, select importance (Medium by default), then choose **Once** or **Repeat weekly**. The form preselects the matching weekday. |
 | `/cadd name:Read all_days:true` | Opens setup with All preselected. All includes weekends and overrides individual selections. |
 | `/cal` | See one Monday–Sunday week at a time. Weekly entries show W. The time axis runs from the earliest start to the latest end across all days and pages of the week. Gaps show free time. Overlapping events share the column side by side. Very small blocks have labels below the grid. **Prev Week** and **Next Week** move seven days. **More events** appears when a day has over five entries. **Refresh** keeps the displayed range. |
 | `/tadd name:Write report` | The popup opens directly. Try a description, an optional MM/DD date and Medium. |
@@ -37,7 +40,7 @@ Open the bot profile from a shared personal server and choose Message. Type `/` 
 | `/done number:3` | Complete a task immediately using its current list number. Refresh after changes because numbers can shift. |
 | `/tedit name:Write report` | Type part of the title and select a suggestion or use `number` instead. Edit the prefilled title, description, due date, importance and checked status. Clearing an optional field removes its value. |
 | `/tdel name:Write report` | Use the title suggestions or specify a list number. Confirm **Delete task** or cancel. Duplicate titles open a private picker for both editing and deleting. |
-| `/cclear` or `/tclear` | Confirm within 60 seconds to clear your calendar (including repeats) or your tasks in this DM or server. Entries added after the prompt are kept. |
+| `/cclear` or `/tclear` | Confirm within 60 seconds to clear your calendar (including repeats) or your tasks across DMs and servers. Entries added after the prompt are kept. |
 | `/cedit name:Study group` | Type any part of the event name and select a suggestion. Choose the schedule if several match, then **Edit event**. Edit the prefilled name, date, weekdays, weekly repeat, time range and importance. |
 | `/cdel name:Study group` | Type part of the name to select a matching event. Choose **Delete next only** to skip the displayed date or **Delete entire schedule** for all dates. Single events have a **Delete event** button. |
 
@@ -57,9 +60,9 @@ Match the current name without worrying about capitalization. If multiple schedu
 The calendar uses Futura Medium on macOS. The renderer falls back to a local font when Futura is unavailable.
 
 - Names can contain spaces and are limited to 40 characters. Both forms offer 🔴 High, 🟡 Medium (default) and 🟢 Low.
-- Enter MM/DD for the next matching date (including today) or YYYY-MM-DD for a specific year, including past dates. Use `/cal date:01/04` to show the week containing January 4. The Yes form automatically sets the weekday and never repeats. For a schedule that repeats starting on a specific date, use the optional date argument on `/cadd` to skip the question, then leave days blank or include the matching weekday. Other chosen days follow the first date.
-- **More specific?** is optional on both event forms. Choose one Start and/or one End offset in five-minute steps from 5 to 55. For 1:15–2:30 PM, pick 1 PM and 2 PM, then Start +15 min and End +30 min. Leave it blank for whole hours.
+- Enter MM/DD for the next matching date (including today) or YYYY-MM-DD for a specific year, including past dates. Use `/cal date:01/04` to show the week containing January 4. Use **Jump to date** or the optional `date` argument on `/cadd` for distant dates.
+- Start minutes and End minutes are separate optional dropdowns. Each accepts one offset from 5 to 55 minutes in five-minute steps. Leave either blank for the exact hour.
 - Without a date, events start on the next selected weekdays, counting today even if the time has passed. A weekday earlier this week first appears next week. Without weekly repeat each selected day occurs once. Start time and End time each list all 24 whole hours from 12 AM to 11 PM. The end must be later than the start. Overnight events aren't supported.
-- The latest calendar post per member per server updates daily within about five minutes of local midnight while online, including Monday rollover. It catches up after restart. Older posts and task lists refresh manually.
-- SQLite stores entries, owner/server IDs and the latest calendar message and channel IDs in `agenda.sqlite3`. Preserve this file across restarts. Expired one-time entries stay stored until deleted by name. Deleting an entry doesn't erase historical Discord messages.
+- Each user’s latest DM calendar updates daily within about five minutes of local midnight while online, including Monday rollover. It catches up after restart. Private server views refresh manually. Shared snapshots never update.
+- On startup, existing server entries join their owner’s personal agenda and old server refresh targets are removed. SQLite stores entries, Discord account IDs and the latest DM calendar message and channel IDs in `agenda.sqlite3`. Preserve this file across restarts. Expired one-time entries stay stored until deleted by name. Deleting an entry doesn't erase historical Discord messages.
 - If commands are silent, check the token and bot connection. For server channels also check SERVER_COMMANDS and channel permissions. If automatic refresh stops after a post is deleted or access is revoked, restore permissions and run `/cal` again. Tests simulate Discord interactions locally.

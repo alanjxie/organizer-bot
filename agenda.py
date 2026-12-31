@@ -116,7 +116,7 @@ def week(rows, today):
 class Store:
     def __init__(self, path):
         self.path = path
-        with closing(self.connect()) as db:
+        with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS entries(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER, owner INTEGER,
@@ -139,6 +139,10 @@ class Store:
                 db.execute("ALTER TABLE entries ADD COLUMN skipped TEXT NOT NULL DEFAULT '[]'")
             if "revision" not in columns:
                 db.execute("ALTER TABLE entries ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+
+            # Retire public refresh targets before combining each owner's agendas.
+            db.execute("DELETE FROM calendars WHERE guild <> 0")
+            db.execute("UPDATE entries SET guild=0 WHERE guild <> 0")
 
     def connect(self):
         db = sqlite3.connect(self.path)
@@ -245,7 +249,7 @@ class Store:
 
     def stale(self, today):
         with closing(self.connect()) as db:
-            return db.execute("SELECT * FROM calendars WHERE refreshed != ?", (today.isoformat(),)).fetchall()
+            return db.execute("SELECT * FROM calendars WHERE guild=0 AND refreshed != ?", (today.isoformat(),)).fetchall()
 
     def update(self, message, today=None):
         with closing(self.connect()) as db, db:

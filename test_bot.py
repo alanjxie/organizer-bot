@@ -14,7 +14,7 @@ from grid import BOTTOM, HEADER, GUTTER, COLUMN, draw_grid, week_bounds, time_y,
 from bot import Organizer, board, calendar_view
 
 TODAY = date(2026, 12, 30)
-SCOPE = (1, 2)
+SCOPE = (0, 2)
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -25,7 +25,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.client = Organizer(self.db)
         self.client.today = lambda: TODAY
         self.msg = Obj(author=Obj(id=2, bot=False), guild=Obj(id=1),
-                       channel=Obj(id=3, send=AsyncMock(return_value=Obj(id=4, edit=AsyncMock()))))
+                       channel=Obj(id=3, send=AsyncMock(return_value=Obj(id=4, edit=AsyncMock(), flags=Obj(ephemeral=True)))))
         self.click = Obj(guild_id=1, user=self.msg.author, response=AsyncMock(),
                          message=self.msg.channel.send.return_value, client=self.client,
                          followup=AsyncMock(), type=d.InteractionType.component)
@@ -65,8 +65,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     picker = picker.setup.prompt
                 await self.select_day(picker, first)
             picker = picker.setup.prompt
+            self.click.data = {"values": priority}
+            await picker.importance.callback(self.click)
             await (picker.weekly if repeat == ["yes"] else picker.once).callback(self.click)
-            inputs = [days or [DAYS[picker.day.weekday()]], [start], [end], list(minutes), priority]
+            inputs = [days or [DAYS[picker.day.weekday()]], [start],
+                      [v for v in minutes if v.startswith("Start:")], [end],
+                      [v for v in minutes if v.startswith("End:")]]
         modal = self.click.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
         for label, value in zip(components, inputs, strict=True):
@@ -94,7 +98,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.click.data = {"custom_id": "detail:2:2"}
         await self.client.on_interaction(self.click)
         self.assertIn("private note", self.click.response.send_message.call_args.args[0])
-        self.assertFalse(self.db.entries(SCOPE, "t"))
+        self.assertTrue(self.db.entries(SCOPE, "t"))
         self.assertFalse(self.db.entries((0, 3), "c"))
         await self.command("/done 1")
         self.assertFalse(self.db.entries((0, 2), "t"))
@@ -121,7 +125,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_task_autocomplete_and_update(self):
         self.db.add(SCOPE, "t", "2035 Paper", "Medium", TODAY, task("draft", "01/05", TODAY))
         self.db.add(SCOPE, "t", "Course 2035", "Low", TODAY, task("", ""))
-        self.db.add((0, 2), "t", "2035 Private", "Low", TODAY, task("", ""))
+        self.db.add((0, 9), "t", "2035 Private", "Low", TODAY, task("", ""))
         self.db.add((1, 3), "t", "2035 Other", "Low", TODAY, task("", ""))
         self.db.add(SCOPE, "c", "2035 Event", "Low", TODAY, event(["All"], "10 AM", "11 AM", True))
         for name in ("tedit", "tdel"):
@@ -180,7 +184,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await prompt.delete.callback(self.click)
         row, = self.db.entries(SCOPE,"t")
         self.assertEqual((row["name"], row["checked"]), ("Math", 1))
-        self.assertFalse(self.db.change_task((0,2),row))
+        self.assertFalse(self.db.change_task((0,9),row))
 
     async def test_task(self):
         modal = await self.form("/tadd Task name", ["private", "01/01", ["Low"]])
@@ -229,6 +233,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(week(rows, date(2027, 1, 11)).values()))
 
     async def test_auto_update(self):
+        self.click.guild_id = None
         await self.command("/cal")
         self.client.today = lambda: date(2027, 1, 4)
         self.client.wait_until_ready = AsyncMock()
@@ -247,6 +252,57 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("number", (await self.command("/tdel 99")).args[0])
         self.assertIn("date", (await self.command("/cal 02/31")).args[0])
         self.assertIn("/tclear", (await self.command("/help")).args[0])
+
+    async def test_private_across_servers_and_dms(self):
+        for cmd in self.client.tree.get_commands():
+            self.assertEqual(cmd.to_dict(self.client.tree)["contexts"], [0, 1])
+        self.click.guild_id = None
+        modal = await self.form("/tadd Essay", ["secret note", "", ["Low"]])
+        await modal.on_submit(self.click)
+        for guild in (1, 99):
+            self.click.guild_id = guild
+            reply = await self.command("/todo")
+            self.assertTrue(reply.kwargs["ephemeral"])
+            self.assertIn("Essay", str(reply.kwargs["view"].to_components()))
+            await self.command("/cal")
+            self.click.response.defer.assert_awaited_with(ephemeral=True)
+        self.click.user = Obj(id=3)
+        self.assertNotIn("Essay", str((await self.command("/todo")).kwargs["view"].to_components()))
+        self.click.user = self.msg.author
+        self.assertTrue((await self.command("/done 1")).kwargs["ephemeral"])
+        self.assertTrue((await self.command("/tclear")).kwargs["ephemeral"])
+        self.click.guild_id = None
+        self.assertNotIn("Essay", str((await self.command("/todo")).kwargs["view"].to_components()))
+
+    async def test_public_snapshots(self):
+        self.db.add(SCOPE, "t", "Essay", "High", TODAY, task("secret note", ""))
+        await self.client.tree.get_command("todo").callback(self.click, public=True)
+        reply = self.click.response.send_message.call_args.kwargs
+        self.assertFalse(reply["ephemeral"])
+        components = str(reply["view"].to_components())
+        self.assertIn("Essay", components)
+        self.assertNotIn("secret note", components)
+        self.assertNotIn("custom_id", components)
+        await self.command("/cal")
+        await self.client.tree.get_command("cal").callback(self.click, public=True)
+        self.click.response.defer.assert_awaited_with(ephemeral=False)
+        view = self.click.edit_original_response.call_args.kwargs["view"]
+        self.assertNotIn("custom_id", str(view.to_components()))
+        self.assertFalse(self.db.stale(date(2027, 1, 4)))
+        self.click.message.flags.ephemeral = False
+        self.click.data = {"custom_id": "check:2:1:0:task"}
+        await self.client.on_interaction(self.click)
+        self.click.response.edit_message.assert_not_awaited()
+        self.assertTrue(self.click.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertFalse(self.db.entries(SCOPE, "t")[0]["checked"])
+
+    def test_migrate_old_server_entries(self):
+        self.db.add((5, 2), "t", "Essay", "High", TODAY, task("", ""))
+        self.db.track((5, 2), 3, 4, TODAY)
+        self.db.track(SCOPE, 6, 7, TODAY)
+        db = Store(self.db.path)
+        self.assertEqual([r["name"] for r in db.entries(SCOPE, "t")], ["Essay"])
+        self.assertEqual([r["message"] for r in db.stale(date(2027, 1, 4))], [7])
 
     async def test_registration(self):
         client = Organizer(self.db, server_commands=False)
@@ -358,7 +414,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         fields = event(["Monday"], "9 AM", "10 AM", True)
         for name in ("Course 2035", "2035 Class", "2035 class", "Lab"):
             self.db.add(SCOPE, "c", name, "High", TODAY, fields)
-        for other in [(0, 2), (1, 3), (2, 2)]:
+        for other in [(0, 9), (1, 3), (2, 2)]:
             self.db.add(other, "c", "2035 Private", "High", TODAY, fields)
         self.db.add(SCOPE, "t", "2035 Task", "Low", TODAY, task("", ""))
         choices = await suggest(self.click, "2035")
@@ -480,7 +536,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([o.value for o in modal.days.options if o.default], ["Thursday"])
         self.assertTrue(modal.weekly)
         components = modal.to_dict()["components"]
-        inputs = [["Thursday","Friday"], ["09:00"], ["10:00"], [], ["Low"]]
+        inputs = [["Thursday","Friday"], ["09:00"], [], ["10:00"], []]
         for label, value in zip(components, inputs, strict=True):
             label["component"]["values"] = value
         modal._refresh(self.click, components, {})
@@ -538,7 +594,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await choice.once.callback(self.click)
         modal = self.click.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
-        for label, value in zip(components, [["Tuesday"], ["13:00"], ["15:00"], ["Start:05"], ["High"]], strict=True):
+        for label, value in zip(components, [["Tuesday"], ["13:00"], ["Start:05"], ["15:00"], []], strict=True):
             label["component"]["values"] = value
         modal._refresh(self.click, components, {})
         await modal.on_submit(self.click)
@@ -560,7 +616,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         modal = self.click.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
         self.assertEqual(len(components), 5)
-        self.assertEqual([c["label"] for c in components[1:3]], ["Start time", "End time"])
+        self.assertEqual([c["label"] for c in components[1::2]], ["Start time", "End time"])
         for control in (modal.start, modal.end):
             self.assertEqual([o.value for o in control.options], [f"{h:02}:00" for h in range(24)])
 
@@ -570,18 +626,27 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_optional_minutes(self):
         inputs = [["Monday"], "", "1 PM - 1 PM", ["yes"], ["High"]]
         modal = await self.form("/cadd Studio", inputs, ["End:55", "Start:15"])
-        self.assertFalse(modal.minutes.required)
-        self.assertEqual((modal.minutes.min_values, modal.minutes.max_values), (0, 2))
-        self.assertEqual({o.value for o in modal.minutes.options},
-                         {f"{side}:{m:02}" for side in ("Start", "End") for m in range(5, 60, 5)})
+        for side, field in (("Start", modal.start_minutes), ("End", modal.end_minutes)):
+            self.assertFalse(field.required)
+            self.assertEqual((field.min_values, field.max_values), (0, 1))
+            self.assertEqual({o.value for o in field.options}, {f"{side}:{m:02}" for m in range(5, 60, 5)})
         await modal.on_submit(self.click)
         row, = self.db.entries(SCOPE, "c")
         self.assertEqual((row["start"], row["end"], row["weekly"]), ("13:15", "13:55", 1))
         self.assertIn("1:15 PM–1:55 PM", self.click.followup.send.call_args.args[0])
-        for values in (["Start:30", "End:15"], ["Start:15", "Start:20"], ["End:07"]):
+        for values in (["Start:30", "End:15"], ["Start:15", "Start:20", "End:55"], ["End:15", "End:20"], ["End:07"]):
             modal = await self.form("/cadd Invalid", inputs, values)
             await modal.on_submit(self.click)
             self.assertIsNone(modal.setup.saved)
+
+    async def test_independent_minutes(self):
+        for options, expected in [([], ("09:00", "10:00")), (["Start:05"], ("09:05", "10:00")),
+                                  (["End:35"], ("09:00", "10:35"))]:
+            modal = await self.form("/cadd Lab", [["Monday"], "", "9 AM - 10 AM", ["no"], ["High"]], options)
+            await modal.on_submit(self.click)
+            row = next(r for r in self.db.entries(SCOPE, "c") if r["id"] == modal.setup.saved)
+            self.assertEqual((row["start"], row["end"]), expected)
+            self.assertEqual(row["priority"], "High")
 
     def test_clock_labels(self):
         self.assertEqual(clock_label("24:00"), "12 AM")
@@ -653,7 +718,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_check_scope_and_persistence(self):
         for owner in (2,3):
-            self.db.add((1,owner),"t","Example","High",TODAY,task("",""))
+            self.db.add((0,owner),"t","Example","High",TODAY,task("",""))
         self.click.data = {"custom_id":"check:2:1:0:task"}
         self.click.user = Obj(id=3)
         await self.client.on_interaction(self.click)
@@ -663,7 +728,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(Store(self.db.path).entries(SCOPE,"t")[0]["checked"])
         await self.command("/todo")
         self.assertFalse(self.db.entries(SCOPE,"t"))
-        self.assertTrue(self.db.entries((1,3),"t"))
+        self.assertTrue(self.db.entries((0,3),"t"))
 
     async def test_changed_numbers(self):
         self.db.add(SCOPE, "t", "Later", "Low", TODAY, task("", ""))
@@ -673,7 +738,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.db.entries(SCOPE, "t")), 2)
 
     async def test_clear_prompts(self):
-        for scope in (SCOPE, (0,2), (1,3)):
+        for scope in (SCOPE, (0,9), (0,3)):
             self.db.add(scope,"t","Example","High",TODAY,task("",""))
             self.db.add(scope,"c","Class","High",TODAY,event(["All"],"11:00","12:00",True))
         cancel = (await self.command("/cclear")).kwargs["view"]
@@ -689,8 +754,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 self.db.add(SCOPE,"t","New","High",TODAY,task("",""))
             await prompt.confirm.callback(self.click)
             self.assertEqual([r["name"] for r in self.db.entries(SCOPE,kind)], ["New"] if kind=="t" else [])
-            self.assertTrue(self.db.entries((0,2),kind))
-            self.assertTrue(self.db.entries((1,3),kind))
+            self.assertTrue(self.db.entries((0,9),kind))
+            self.assertTrue(self.db.entries((0,3),kind))
 
     async def test_pages(self):
         for i in range(30):
