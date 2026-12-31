@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord as d
 
-from agenda import clock_label, Store, event, task, week, parse_time
+from agenda import DAYS, clock_label, Store, event, task, week, parse_time
 from PIL import Image
 from grid import BOTTOM, HEADER, GUTTER, COLUMN, draw_grid, week_bounds, time_y, lanes
 from bot import Organizer, board, calendar_view
@@ -51,13 +51,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         if cmd == "cadd":
             days, when, times, repeat, priority = inputs
             start, end = map(parse_time, times.split(" - "))
-            if repeat == ["yes"]:
-                days = [*days, "Repeat weekly"]
-            inputs = [days, [start], [end], list(minutes), priority]
             args = [name.removesuffix(" --all"), when, name.endswith(" --all")]
         await self.client.tree.get_command(cmd).callback(self.click, *args)
-        if cmd == "cadd" and not when and not args[2]:
-            await self.choose_event("no")
+        if cmd == "cadd":
+            self.click.edit_original_response = AsyncMock()
+            picker = self.click.response.send_message.call_args.kwargs["view"]
+            if not when:
+                first = TODAY
+                if days and "All" not in days:
+                    first += timedelta(days=(DAYS.index(days[0])-TODAY.weekday())%7)
+                if first > picker.first + timedelta(days=6):
+                    await picker.next_week.callback(self.click)
+                    picker = picker.setup.prompt
+                await self.select_day(picker, first)
+            picker = picker.setup.prompt
+            await (picker.weekly if repeat == ["yes"] else picker.once).callback(self.click)
+            inputs = [days or [DAYS[picker.day.weekday()]], [start], [end], list(minutes), priority]
         modal = self.click.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
         for label, value in zip(components, inputs, strict=True):
@@ -449,65 +458,106 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with Image.open(draw_grid(week([entry]*count, TODAY), TODAY, page)) as image:
                 self.assertEqual(image.size, (2100, 1260))
 
-    async def test_immediate_forms(self):
-        self.click.guild_id = None
-        self.click.message = None
-        for name, args, labels in [
-            ("cadd", ("Study", "01/04"), ["Days · first date 2027-01-04", "Start time", "End time", "More specific? (optional)", "Importance"]),
-            ("tadd", ("Read",), ["Description", "Due date", "Importance"]),
-        ]:
-            command = self.client.tree.get_command(name)
-            await command.callback(self.click, *args)
-            modal = self.click.response.send_modal.call_args.args[0]
-            components = modal.to_dict()["components"]
-            self.assertEqual([c["label"] for c in components], labels)
-            inputs = [["Repeat weekly"], ["09:00"], ["10:00"], [], ["Low"]] if name == "cadd" else ["note", "", ["High"]]
-            for label, value in zip(components, inputs, strict=True):
-                item = label["component"]
-                item["values" if item["type"] == 3 else "value"] = value
-            modal._refresh(self.click, components, {})
-            await modal.on_submit(self.click)
-        event_row = self.db.entries((0, 2), "c")[0]
-        self.assertEqual((event_row["weekly"], event_row["priority"], event_row["start"]), (1, "Low", "09:00"))
-        self.assertEqual(self.db.entries((0, 2), "t")[0]["description"], "note")
+    async def select_day(self, picker, day):
+        button = next(b for b in picker.children if getattr(b, "day", None) == day)
+        await button.callback(self.click)
+        return picker.setup.prompt
 
-    async def choose_event(self, answer, prompt=None):
-        self.click.edit_original_response = AsyncMock()
-        prompt = prompt or self.click.response.send_message.call_args.kwargs["view"]
-        self.click.data = {"values": [answer]}
-        await prompt.choose.callback(self.click)
-        return self.click.response.send_modal.call_args.args[0]
+    async def test_picker_autoselects_weekday(self):
+        self.click.guild_id = None
+        response = await self.command("/cadd Lab")
+        self.assertTrue(response.kwargs["ephemeral"])
+        picker = response.kwargs["view"]
+        self.assertEqual(len([b for b in picker.children if hasattr(b, "day")]), 7)
+        self.assertIn("Dec 28, 2026 – Jan 03, 2027", response.args[0])
+        await picker.next_week.callback(self.click)
+        picker = picker.setup.prompt
+        self.assertEqual(picker.first, date(2027,1,4))
+        choice = await self.select_day(picker, date(2027,1,7))
+        self.assertIn("Thursday selected", choice.content)
+        await choice.weekly.callback(self.click)
+        modal = self.click.response.send_modal.call_args.args[0]
+        self.assertEqual([o.value for o in modal.days.options if o.default], ["Thursday"])
+        self.assertTrue(modal.weekly)
+        components = modal.to_dict()["components"]
+        inputs = [["Thursday","Friday"], ["09:00"], ["10:00"], [], ["Low"]]
+        for label, value in zip(components, inputs, strict=True):
+            label["component"]["values"] = value
+        modal._refresh(self.click, components, {})
+        await modal.on_submit(self.click)
+        rows = self.db.entries((0,2), "c")
+        self.assertEqual(rows[0]["created"], "2027-01-07")
+        self.assertEqual(rows[0]["weekly"], 1)
+        self.assertEqual(rows[0]["days"], 24)
+        self.assertFalse(any(week(rows,TODAY).values()))
+        self.assertTrue(week(rows,date(2027,1,14))[date(2027,1,14)])
+        self.assertTrue(choice.is_finished())
+
+    async def test_change_date_and_owner(self):
+        picker = (await self.command("/cadd Read")).kwargs["view"]
+        self.click.user = Obj(id=3)
+        self.assertFalse(await picker.interaction_check(self.click))
+        self.click.user = self.msg.author
+        await picker.today.callback(self.click)
+        choice = picker.setup.prompt
+        self.assertEqual(choice.day, TODAY)
+        await choice.back.callback(self.click)
+        picker = choice.setup.prompt
+        await picker.previous.callback(self.click)
+        earlier = picker.setup.prompt
+        self.assertEqual(earlier.first, date(2026,12,21))
+        self.assertFalse(await choice.interaction_check(self.click))
+        self.assertFalse(self.db.entries(SCOPE,"c"))
+
+    async def test_date_shortcut_and_task_form(self):
+        await self.client.tree.get_command("cadd").callback(self.click, "Study", "01/04")
+        choice = self.click.response.send_message.call_args.kwargs["view"]
+        self.assertIn("Monday selected", choice.content)
+        await choice.once.callback(self.click)
+        modal = self.click.response.send_modal.call_args.args[0]
+        self.assertEqual([o.value for o in modal.days.options if o.default], ["Monday"])
+        self.assertFalse(modal.weekly)
+        await self.command("/tadd Read")
+        form = self.click.response.send_modal.call_args.args[0]
+        self.assertEqual([c["label"] for c in form.to_dict()["components"]], ["Description", "Due date", "Importance"])
 
     async def test_distant_event(self):
-        await self.command("/cadd Graduation")
-        response = self.click.response.send_message.call_args
-        self.assertIn("Date-specific event?", response.args[0])
-        self.assertTrue(response.kwargs["ephemeral"])
-        self.assertEqual([o.label for o in response.kwargs["view"].choose.options], ["Yes", "No"])
+        picker = (await self.command("/cadd Graduation")).kwargs["view"]
         for raw in ["02/30", "06/15"]:
-            modal = await self.choose_event("yes", response.kwargs["view"])
-            components = modal.to_dict()["components"]
-            self.assertEqual([c["label"] for c in components], ["Date", "Start time", "End time", "More specific? (optional)", "Importance"])
-            for label, value in zip(components, [raw, ["13:00"], ["15:00"], ["Start:05"], ["High"]], strict=True):
-                item = label["component"]
-                item["values" if item["type"] == 3 else "value"] = value
-            modal._refresh(self.click, components, {})
-            await modal.on_submit(self.click)
+            await picker.jump.callback(self.click)
+            jump = self.click.response.send_modal.call_args.args[0]
+            fields = jump.to_dict()["components"]
+            fields[0]["component"]["value"] = raw
+            jump._refresh(self.click, fields, {})
+            await jump.on_submit(self.click)
             if raw == "02/30":
-                self.assertFalse(self.db.entries(SCOPE, "c"))
+                self.assertIs(picker.setup.prompt, picker)
+                self.assertIn("valid", self.click.response.send_message.call_args.args[0])
+        choice = picker.setup.prompt
+        self.assertIn("Tuesday selected", choice.content)
+        await choice.once.callback(self.click)
+        modal = self.click.response.send_modal.call_args.args[0]
+        components = modal.to_dict()["components"]
+        for label, value in zip(components, [["Tuesday"], ["13:00"], ["15:00"], ["Start:05"], ["High"]], strict=True):
+            label["component"]["values"] = value
+        modal._refresh(self.click, components, {})
+        await modal.on_submit(self.click)
         rows = Store(self.db.path).entries(SCOPE, "c")
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["start"], rows[0]["end"]), ("13:05", "15:00"))
         target = date(2027, 6, 15)
         self.assertFalse(any(week(rows, TODAY).values()))
-        actual = week(rows, target)
-        self.assertEqual([day for day in actual if actual[day]], [target])
+        self.assertTrue(week(rows, target)[target])
+        self.assertFalse(any(week(rows, target+timedelta(weeks=1)).values()))
         self.assertIn("/cal date:2027-06-15", self.click.followup.send.call_args.args[0])
         self.assertIn("Graduation", str((await self.command("/cal 06/15")).kwargs["view"].to_components()))
 
     async def test_time_selects(self):
         await self.client.tree.get_command("cadd").callback(self.click, "Class")
-        modal = await self.choose_event("no")
+        picker = self.click.response.send_message.call_args.kwargs["view"]
+        choice = await self.select_day(picker, TODAY)
+        await choice.once.callback(self.click)
+        modal = self.click.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
         self.assertEqual(len(components), 5)
         self.assertEqual([c["label"] for c in components[1:3]], ["Start time", "End time"])

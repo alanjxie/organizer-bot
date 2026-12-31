@@ -4,7 +4,7 @@ import os
 import re
 import ssl
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # aiohttp builds its TLS context at import time. Some macOS Python
@@ -16,14 +16,14 @@ import discord as d
 from discord.ext import tasks
 from dotenv import load_dotenv
 
-from agenda import event, occurs, next_occurrence, clock_label, time_range, DAYS, LEVELS, Store, first_dates, parse_date, schedule, task, week
+from agenda import monday, event, occurs, next_occurrence, clock_label, time_range, DAYS, LEVELS, Store, first_dates, parse_date, schedule, task, week
 from grid import draw_grid, PAGE_SIZE
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("organizer")
 HELP = ("**Calendar**  `/cal` · `/cadd` · `/cedit` · `/cdel` · `/cclear`\n"
         "**Tasks**  `/todo` · `/tadd` · `/tedit` · `/tdel` · `/done` · `/tclear`\n"
-        "With `/cadd`, choose Yes for one date or No for weekdays. Jump to a date with `/cal date:06/15`.\n"
+        "With `/cadd`, pick a date, then choose Once or Repeat weekly. Jump to a date with `/cal date:06/15`.\n"
         "🔴 High   🟡 Medium   🟢 Low  ·  Lists appear in this channel. Descriptions open privately.")
 TITLES = {"c": "event", "t": "task"}
 
@@ -66,22 +66,17 @@ def precise_times(start, end, choices):
 
 
 class EntryForm(d.ui.Modal):
-    def __init__(self, setup, *, specific=False):
+    def __init__(self, setup, *, first=None, weekly=False):
         super().__init__(title=f"Add {TITLES[setup.kind]} · {setup.name[:26]}", timeout=600)
         self.setup = setup
-        self.specific = specific
+        self.first, self.weekly = first, weekly
         if setup.kind == "c":
-            if specific:
-                self.when = d.ui.TextInput(placeholder="MM/DD or YYYY-MM-DD", max_length=10)
-                self.field("Date", self.when)
-            else:
-                # Group the optional recurrence with weekdays to keep the form at five fields.
-                options = {x: x for x in (*DAYS, "All", "Repeat weekly")}
-                self.days = menu(options, default="All" if setup.all_days else None, multiple=True)
-                self.days.placeholder = "Choose days and optionally Repeat weekly"
-                self.days.required = not setup.when
-                self.days.min_values = 0 if setup.when else 1
-                self.field(f"Days · first date {setup.when}" if setup.when else "Days & recurrence", self.days)
+            weekday = DAYS[first.weekday()]
+            self.days = menu({x: x for x in (*DAYS, "All")},
+                             default="All" if setup.all_days else weekday, multiple=True)
+            frequency = "Weekly" if weekly else "Once"
+            self.field(f"{frequency} · {first:%m/%d/%Y} · Days", self.days)
+            self.children[0].description = f"{weekday} is selected. Add more days if needed."
             self.start = time_menu()
             self.end = time_menu()
             self.field("Start time", self.start)
@@ -116,14 +111,7 @@ class EntryForm(d.ui.Modal):
                 if start not in {o.value for o in self.start.options} or end not in {o.value for o in self.end.options}:
                     raise ValueError("Choose a listed start and end time.")
                 start, end = precise_times(start, end, self.minutes.values)
-                if self.specific:
-                    if not self.when.value.strip():
-                        raise ValueError("Enter a date in MM/DD format.")
-                    anchor, fields = schedule([], self.when.value, start, end, False, today)
-                else:
-                    repeat = "Repeat weekly" in self.days.values
-                    days = [day for day in self.days.values if day != "Repeat weekly"]
-                    anchor, fields = schedule(days, setup.when, start, end, repeat, today)
+                anchor, fields = schedule(self.days.values, self.first.isoformat(), start, end, self.weekly, today)
             else:
                 fields = task(self.description.value, self.due.value, today)
         except (ValueError, IndexError) as exc:
@@ -161,9 +149,8 @@ class EntryForm(d.ui.Modal):
 
 
 class Setup:
-    def __init__(self, scope, kind, name, all_days=False, when=""):
+    def __init__(self, scope, kind, name, all_days=False):
         self.scope, self.kind, self.name = scope, kind, name
-        self.when = when
         self.all_days = all_days
         self.prompt = None
         self.saved = None
@@ -176,30 +163,113 @@ class Setup:
         return True
 
 
-class EventChoice(d.ui.View):
-    def __init__(self, setup, origin):
-        super().__init__(timeout=600)
-        self.setup = setup
-        self.origin = origin
+class DateButton(d.ui.Button):
+    def __init__(self, day, today):
+        super().__init__(label=f"{day:%a %m/%d}", row=day.weekday() // 4,
+                         style=d.ButtonStyle.primary if day == today else d.ButtonStyle.secondary)
+        self.day = day
 
-    @d.ui.select(placeholder="Date-specific event?", options=[
-        d.SelectOption(label="Yes", value="yes", description="One event on a specific date"),
-        d.SelectOption(label="No", value="no", description="Choose weekdays and optional weekly repeats"),
-    ])
-    async def choose(self, interaction, select):
+    async def callback(self, interaction):
+        await self.view.show(interaction, self.day, selected=True)
+
+
+class JumpToDate(d.ui.Modal):
+    def __init__(self, picker):
+        super().__init__(title="Jump to date", timeout=600)
+        self.picker = picker
+        self.when = d.ui.TextInput(placeholder="MM/DD or YYYY-MM-DD", max_length=10)
+        self.add_item(d.ui.Label(text="First date", component=self.when,
+                                 description="MM/DD uses the next matching date, including today."))
+
+    async def on_submit(self, interaction):
+        if not await self.picker.interaction_check(interaction):
+            return
+        try:
+            day = event_date(self.when.value, interaction.client.today())
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await self.picker.show(interaction, day, selected=True)
+
+
+def event_date(raw, today):
+    day = parse_date(raw, today)
+    if not 2 <= day.year <= 9998:
+        raise ValueError("Choose a year between 0002 and 9998.")
+    return day
+
+
+class EventPicker(d.ui.View):
+    def __init__(self, setup, origin, day, *, selected=False):
+        super().__init__(timeout=600)
+        self.setup, self.origin, self.day = setup, origin, day
+        self.first = monday(day)
+        name = safe(setup.name)
+        if selected:
+            for control in (self.previous, self.today, self.next_week, self.jump):
+                self.remove_item(control)
+            days = "All seven days" if setup.all_days else DAYS[day.weekday()]
+            self.content = f"**{name}** · {day:%B %d, %Y}\n{days} selected. Should this repeat?"
+        else:
+            for control in (self.once, self.weekly, self.back):
+                self.remove_item(control)
+            last = self.first + timedelta(days=6)
+            self.content = f"**{name}** · Choose the first date\n{self.first:%b %d, %Y} – {last:%b %d, %Y}"
+            for offset in range(7):
+                button = DateButton(self.first + timedelta(days=offset), origin.client.today())
+                button.disabled = not 2 <= button.day.year <= 9998
+                self.add_item(button)
+            self.previous.disabled = (self.first - timedelta(days=1)).year < 2
+            self.next_week.disabled = (last + timedelta(days=1)).year > 9998
+
+    async def interaction_check(self, interaction):
         if not await self.setup.interaction_check(interaction):
-            return
-        if self.setup.saved:
-            await interaction.response.send_message("Already saved.", ephemeral=True)
-            return
-        specific = interaction.data["values"][0] == "yes"
-        await interaction.response.send_modal(EntryForm(self.setup, specific=specific))
+            return False
+        if self.setup.saved or self.is_finished() or self.setup.prompt is not self:
+            await interaction.response.send_message("Use the latest picker or run `/cadd` again.", ephemeral=True)
+            return False
+        return True
+
+    async def show(self, interaction, day, *, selected=False):
+        picker = EventPicker(self.setup, self.origin, day, selected=selected)
+        await interaction.response.edit_message(content=picker.content, view=picker)
+        self.setup.prompt = picker
+        self.stop()
+
+    @d.ui.button(label="Prev Week", row=2)
+    async def previous(self, interaction, button):
+        await self.show(interaction, self.first - timedelta(days=7))
+
+    @d.ui.button(label="Today", row=2)
+    async def today(self, interaction, button):
+        await self.show(interaction, interaction.client.today(), selected=True)
+
+    @d.ui.button(label="Next Week", row=2)
+    async def next_week(self, interaction, button):
+        await self.show(interaction, self.first + timedelta(days=7))
+
+    @d.ui.button(label="Jump to date", row=2)
+    async def jump(self, interaction, button):
+        await interaction.response.send_modal(JumpToDate(self))
+
+    @d.ui.button(label="Once", style=d.ButtonStyle.primary)
+    async def once(self, interaction, button):
+        await interaction.response.send_modal(EntryForm(self.setup, first=self.day))
+
+    @d.ui.button(label="Repeat weekly", style=d.ButtonStyle.primary)
+    async def weekly(self, interaction, button):
+        await interaction.response.send_modal(EntryForm(self.setup, first=self.day, weekly=True))
+
+    @d.ui.button(label="Change date")
+    async def back(self, interaction, button):
+        await self.show(interaction, self.day)
 
     async def on_timeout(self):
-        try:
-            await self.origin.edit_original_response(content="Selection expired. Run `/cadd` again.", view=None)
-        except d.HTTPException:
-            pass
+        if self.setup.prompt is self and not self.setup.saved:
+            try:
+                await self.origin.edit_original_response(content="Selection expired. Run `/cadd` again.", view=None)
+            except d.HTTPException:
+                pass
 
 
 def calendar_view(owner, rows, today, target=None, page=0):
@@ -589,7 +659,7 @@ class Organizer(d.Client):
         self.tree = d.app_commands.CommandTree(self, allowed_contexts=contexts)
 
         @self.tree.command(description="Open the calendar event form")
-        @d.app_commands.describe(name="Event name", date="First date (MM/DD or YYYY-MM-DD). Omit to choose weekdays.", all_days="Preselect all seven days")
+        @d.app_commands.describe(name="Event name", date="Skip the date picker with MM/DD or YYYY-MM-DD.", all_days="Preselect all seven days")
         async def cadd(interaction: d.Interaction, name: d.app_commands.Range[str, 1, 40], date: str = "", all_days: bool = False):
             await self.open_entry(interaction, "c", name, date, all_days)
 
@@ -698,19 +768,17 @@ class Organizer(d.Client):
         if not 1 <= len(name) <= 40:
             await interaction.response.send_message("Enter a name of 1–40 characters.", ephemeral=True)
             return
-        if when:
-            try:
-                when = parse_date(when, self.today()).isoformat()
-            except ValueError as exc:
-                await interaction.response.send_message(str(exc), ephemeral=True)
-                return
-        setup = Setup((interaction.guild_id or 0, interaction.user.id), kind, name, all_days, when)
-        if kind == "c" and not when and not all_days:
-            setup.prompt = EventChoice(setup, interaction)
-            await interaction.response.send_message(f"**{safe(name)}** · Date-specific event?",
-                                                    view=setup.prompt, ephemeral=True)
-        else:
+        setup = Setup((interaction.guild_id or 0, interaction.user.id), kind, name, all_days)
+        if kind == "t":
             await interaction.response.send_modal(EntryForm(setup))
+            return
+        try:
+            day = event_date(when, self.today()) if when else self.today()
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        setup.prompt = EventPicker(setup, interaction, day, selected=bool(when))
+        await interaction.response.send_message(setup.prompt.content, view=setup.prompt, ephemeral=True)
 
     async def setup_hook(self):
         self.refresh.start()
