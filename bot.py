@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 import ssl
 import sys
 from datetime import date, datetime, timedelta
@@ -673,11 +674,13 @@ async def failure(interaction):
 
 
 class Organizer(d.Client):
-    def __init__(self, store, *, server_commands=True):
+    def __init__(self, store, *, server_commands=True, retention_days=7):
         intents = d.Intents.none()
         intents.guilds = server_commands
         super().__init__(intents=intents, allowed_mentions=d.AllowedMentions.none())
         self.store = store
+        self.retention_days = retention_days
+        self.last_cleanup = None
         self.displayed_tasks = {}
 
         contexts = d.app_commands.AppCommandContext(guild=server_commands, dm_channel=True, private_channel=False)
@@ -845,6 +848,14 @@ class Organizer(d.Client):
     async def refresh(self):
         await self.wait_until_ready()
         today = self.today()
+        if self.retention_days >= 0 and self.last_cleanup != today:
+            try:
+                removed = await asyncio.to_thread(self.store.recycle_events, today, self.retention_days)
+            except (sqlite3.Error, ValueError):
+                LOG.exception("Event cleanup failed, retrying next cycle")
+            else:
+                self.last_cleanup = today
+                LOG.info("Removed %d expired calendar schedules", removed)
         for row in await asyncio.to_thread(self.store.stale, today):
             try:
                 channel = self.get_partial_messageable(row["channel"])
@@ -971,4 +982,10 @@ if __name__ == "__main__":
     if not token:
         raise SystemExit("Set DISCORD_TOKEN in .env first. See README.md.")
     servers = os.getenv("SERVER_COMMANDS", "true").lower() == "true"
-    Organizer(Store(ROOT / "agenda.sqlite3"), server_commands=servers).run(token)
+    try:
+        retention = int(os.getenv("EVENT_RETENTION_DAYS", "7"))
+        if retention < -1:
+            raise ValueError
+    except ValueError:
+        raise SystemExit("EVENT_RETENTION_DAYS must be -1 or a nonnegative integer.") from None
+    Organizer(Store(ROOT / "agenda.sqlite3"), server_commands=servers, retention_days=retention).run(token)

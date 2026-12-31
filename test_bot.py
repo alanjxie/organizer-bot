@@ -232,6 +232,49 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(map(len, following.values())), 2)
         self.assertFalse(any(week(rows, date(2027, 1, 11)).values()))
 
+    def test_cleanup_boundaries(self):
+        for age in (40, 30, 8, 7, 1, 0, -1):
+            day = TODAY - timedelta(days=age)
+            self.db.add(SCOPE, "c", str(age), "Low", day,
+                        event([DAYS[day.weekday()]], "9 AM", "10 AM", False))
+        old = TODAY - timedelta(days=100)
+        self.db.add(SCOPE, "c", "weekly", "Low", old, event(["All"], "9 AM", "10 AM", True))
+        self.db.add(SCOPE, "t", "overdue", "Low", old, task("", old.isoformat()))
+        self.assertEqual(self.db.recycle_events(TODAY, -1), 0)
+        self.assertEqual(self.db.recycle_events(TODAY, 30), 1)
+        self.assertEqual(self.db.recycle_events(TODAY, 7), 2)
+        self.assertEqual(self.db.recycle_events(TODAY, 7), 0)
+        self.assertEqual(self.db.recycle_events(TODAY, 0), 2)
+        self.assertEqual({r["name"] for r in self.db.entries(SCOPE, "c")}, {"weekly", "0", "-1"})
+        self.assertEqual(len(self.db.entries(SCOPE, "t")), 1)
+
+    def test_cleanup_uses_last_unskipped_date(self):
+        monday = TODAY - timedelta(days=2)
+        for name in ("Keep", "Remove"):
+            self.db.add(SCOPE, "c", name, "Low", monday,
+                        event(["Monday", "Sunday"], "9 AM", "10 AM", False))
+        sunday = monday + timedelta(days=6)
+        self.db.change_event(SCOPE, self.db.entries(SCOPE, "c")[1], sunday)
+        self.assertEqual(self.db.recycle_events(TODAY, 0), 1)
+        self.assertEqual(self.db.entries(SCOPE, "c")[0]["name"], "Keep")
+        self.assertEqual(self.db.recycle_events(sunday, 0), 0)
+        self.assertEqual(self.db.recycle_events(sunday + timedelta(days=1), 0), 1)
+
+    async def test_cleanup_startup_and_rollover(self):
+        for age in (7, 8):
+            day = TODAY - timedelta(days=age)
+            self.db.add(SCOPE, "c", str(age), "Low", day,
+                        event([DAYS[day.weekday()]], "9 AM", "10 AM", False))
+        self.client.wait_until_ready = AsyncMock()
+        self.db.recycle_events = Mock(wraps=self.db.recycle_events)
+        await self.client.refresh()
+        await self.client.refresh()
+        self.db.recycle_events.assert_called_once_with(TODAY, 7)
+        self.assertEqual([r["name"] for r in self.db.entries(SCOPE, "c")], ["7"])
+        self.client.today = lambda: TODAY + timedelta(days=1)
+        await self.client.refresh()
+        self.assertFalse(self.db.entries(SCOPE, "c"))
+
     async def test_auto_update(self):
         self.click.guild_id = None
         await self.command("/cal")

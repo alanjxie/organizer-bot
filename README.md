@@ -29,6 +29,14 @@ Use `/cal public:true` or `/todo public:true` to post a static page in a server 
 
 Open the bot profile from a shared personal server and choose Message. Type `/` and select the organizer’s `/help` command. Closing Discord or stopping Python preserves submitted items in the local database. Restart Python to receive commands again.
 
+## Calendar history
+
+By default the bot keeps today and the previous seven calendar days. On startup and on the first five-minute refresh after local midnight, it permanently deletes one-time schedules whose last unskipped date is older than that window. Weekly schedules and tasks are unaffected. SQLite can reuse the freed space without shrinking the file.
+
+Set `EVENT_RETENTION_DAYS` in `.env` before starting the updated bot. Use `0` to clear yesterday and earlier, `7` for the default, `30` for a longer history, or `-1` to disable cleanup. The setting applies to all users. Back up `agenda.sqlite3` while the bot is stopped if you want to preserve older history.
+
+## Commands
+
 | Command | Expected result |
 | --- | --- |
 | `/help` | Show the main commands and priority colors. |
@@ -64,5 +72,5 @@ The calendar uses Futura Medium on macOS. The renderer falls back to a local fon
 - Start minutes and End minutes are separate optional dropdowns. Each accepts one offset from 5 to 55 minutes in five-minute steps. Leave either blank for the exact hour.
 - Without a date, events start on the next selected weekdays, counting today even if the time has passed. A weekday earlier this week first appears next week. Without weekly repeat each selected day occurs once. Start time and End time each list all 24 whole hours from 12 AM to 11 PM. The end must be later than the start. Overnight events aren't supported.
 - Each user’s latest DM calendar updates daily within about five minutes of local midnight while online, including Monday rollover. It catches up after restart. Private server views refresh manually. Shared snapshots never update.
-- On startup, existing server entries join their owner’s personal agenda and old server refresh targets are removed. SQLite stores entries, Discord account IDs and the latest DM calendar message and channel IDs in `agenda.sqlite3`. Preserve this file across restarts. Expired one-time entries stay stored until deleted by name. Deleting an entry doesn't erase historical Discord messages.
+- On startup, existing server entries join their owner’s personal agenda and old server refresh targets are removed. SQLite stores entries, Discord account IDs and the latest DM calendar message and channel IDs in `agenda.sqlite3`. Preserve this file across restarts. Deleting an entry doesn't erase historical Discord messages.
 - If commands are silent, check the token and bot connection. For server channels also check SERVER_COMMANDS and channel permissions. If automatic refresh stops after a post is deleted or access is revoked, restore permissions and run `/cal` again. Tests simulate Discord interactions locally.

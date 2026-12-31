@@ -242,6 +242,25 @@ class Store:
             return db.execute("DELETE FROM entries WHERE guild=? AND owner=? AND kind=? AND id=?",
                               (*scope, kind, number)).rowcount
 
+    def recycle_events(self, today, retention_days):
+        if retention_days < 0 or retention_days >= today.toordinal() - 1:
+            return 0
+        cutoff = today - timedelta(days=retention_days)
+        # A one-time schedule can cover several dates in its first seven days.
+        earliest = date.fromordinal(max(1, cutoff.toordinal() - 6))
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM entries WHERE kind='c' AND weekly=0 AND created < ?",
+                       (earliest.isoformat(),))
+            candidates = db.execute("""SELECT id, created, days, skipped FROM entries
+                                       WHERE kind='c' AND weekly=0 AND created < ?""",
+                                    (cutoff.isoformat(),)).fetchall()
+            for row in candidates:
+                skipped = json.loads(row["skipped"])
+                dates = first_dates(date.fromisoformat(row["created"]), row["days"])
+                if not any(day >= cutoff and day.isoformat() not in skipped for day in dates):
+                    db.execute("DELETE FROM entries WHERE id=?", (row["id"],))
+            return db.total_changes
+
     def track(self, scope, channel, message, today):
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO calendars VALUES(?,?,?,?,?)",
