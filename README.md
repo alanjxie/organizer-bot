@@ -1,14 +1,11 @@
 # Alan’s Organizer Bot
 
-A personal weekly calendar and task list. Direct messages are enabled by default. Your DM agenda is separate from each server agenda. Run one copy of the Python bot on a machine that stays online.
-
-**In optional server mode, channel visibility matters.** Everyone in the channel can see commands, names, dates, times and priorities. Only the owner can use their controls, view descriptions or remove their entries. Use a private text channel for a private agenda. Your agenda follows you across channels in the same server. The latest calendar post can show events added later in other channels.
+A personal weekly calendar and task list. Direct messages are enabled by default. **MEANT FOR DMS AND PERSONAL USE ONLY**.
 
 ## First run
 
-1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications). Leave Message Content Intent off. To also use server channels, set `SERVER_COMMANDS=true` in `.env` before starting. Leave Presence and Server Members off.
-2. For Guild Install, select the **bot** and **applications.commands** scopes with **View Channels**, **Send Messages** and **Attach Files** for the calendar grid. Use the install link to add the bot to a test server you manage. Check the text channel's permission overrides. The bot registers its slash commands at startup.
-3. In the project directory, use Python 3.11. The local workspace already has the environment and dependencies. For a fresh checkout run
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications). 
+2. In the project directory, use Python 3.11. The local workspace already has the environment and dependencies. For a fresh checkout run
 
    ```sh
    python3 -m venv .venv
@@ -27,9 +24,7 @@ A personal weekly calendar and task list. Direct messages are enabled by default
 
    Stop with Control+C. Restart after changing configuration. Sleeping the computer takes the bot offline.
 
-## Try it in a DM
-
-Open the bot profile from a shared server and choose Message. Type `/` and select the organizer’s `/help` command. Closing Discord or stopping Python preserves submitted items in the local database. Restart Python to receive commands again.
+Open the bot profile from a shared personal server and choose Message. Type `/` and select the organizer’s `/help` command. Closing Discord or stopping Python preserves submitted items in the local database. Restart Python to receive commands again.
 
 | Command | Expected result |
 | --- | --- |
