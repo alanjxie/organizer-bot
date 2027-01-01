@@ -129,7 +129,17 @@ class Store:
                     guild INTEGER, owner INTEGER, channel INTEGER, message INTEGER,
                     refreshed TEXT, PRIMARY KEY(guild,owner)
                 );
+                CREATE TABLE IF NOT EXISTS notifications(
+                    owner INTEGER PRIMARY KEY, guild INTEGER NOT NULL,
+                    channel INTEGER NOT NULL, importance TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reminders_sent(
+                    entry INTEGER, day TEXT, PRIMARY KEY(entry,day)
+                );
             """)
+
+            if "public" not in {r["name"] for r in db.execute("PRAGMA table_info(notifications)")}:
+                db.execute("ALTER TABLE notifications ADD COLUMN public INTEGER NOT NULL DEFAULT 0")
 
             if "checked" not in {r["name"] for r in db.execute("PRAGMA table_info(entries)")}:
                 db.execute("ALTER TABLE entries ADD COLUMN checked INTEGER NOT NULL DEFAULT 0")
@@ -260,6 +270,68 @@ class Store:
                 if not any(day >= cutoff and day.isoformat() not in skipped for day in dates):
                     db.execute("DELETE FROM entries WHERE id=?", (row["id"],))
             return db.total_changes
+
+    def notification_settings(self, owner):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT * FROM notifications WHERE owner=?", (owner,)).fetchone()
+
+    def set_notifications(self, owner, guild, channel, setting, previous=None):
+        with closing(self.connect()) as db, db:
+            if setting == "off":
+                db.execute("DELETE FROM notifications WHERE owner=?", (owner,))
+            elif setting == "private":
+                db.execute("UPDATE notifications SET public=0 WHERE owner=?", (owner,))
+            else:
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("SELECT * FROM notifications WHERE owner=?", (owner,)).fetchone()
+                if setting == "public":
+                    if current != previous:
+                        raise ValueError("Settings changed. Run /notify again to confirm.")
+                    importance = current["importance"] if current else "all"
+                    public = True
+                else:
+                    importance = setting
+                    public = bool(current and current["public"])
+                db.execute("""INSERT OR REPLACE INTO notifications(owner,guild,channel,importance,public)
+                              VALUES(?,?,?,?,?)""", (owner, guild, channel, importance, public))
+                return public
+
+    def pending_reminders(self, now):
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        limit = now + timedelta(hours=1)
+        groups = {}
+        with closing(self.connect()) as db, db:
+            # Only today's and tomorrow's occurrences can still be eligible.
+            db.execute("DELETE FROM reminders_sent WHERE day < ?", (today.isoformat(),))
+            for day in (today, tomorrow):
+                low = now.strftime("%H:%M") if day == today else ""
+                high = limit.strftime("%H:%M") if day == limit.date() else "24:00"
+                tasks_due = day == tomorrow and now.hour >= 9
+                events_due = day <= limit.date()
+                if not (events_due or tasks_due):
+                    continue
+                rows = db.execute("""
+                    SELECT e.*, n.guild AS server, n.channel, :day AS occurrence FROM notifications n
+                    JOIN entries e ON e.guild=0 AND e.owner=n.owner
+                    LEFT JOIN reminders_sent s ON s.entry=e.id AND s.day=:day
+                    WHERE s.entry IS NULL AND (n.importance='all' OR n.importance=lower(e.priority))
+                      AND ((:events AND e.kind='c' AND e.start>:low AND e.start<=:high
+                            AND e.created<=:day AND (e.weekly OR e.created>=:earliest))
+                        OR (:tasks AND e.kind='t' AND e.checked=0 AND e.due=:day))
+                """, dict(day=day.isoformat(), events=events_due, low=low, high=high,
+                          earliest=(day - timedelta(days=6)).isoformat(), tasks=tasks_due))
+                for row in rows:
+                    if row["kind"] == "c" and not occurs(dict(row, skipped=json.loads(row["skipped"])), day):
+                        continue
+                    key = (row["server"], row["channel"], row["owner"])
+                    groups.setdefault(key, []).append(row)
+        return groups
+
+    def mark_reminded(self, items):
+        with closing(self.connect()) as db, db:
+            db.executemany("INSERT OR IGNORE INTO reminders_sent VALUES(?,?)",
+                           [(item["id"], item["occurrence"]) for item in items])
 
     def track(self, scope, channel, message, today):
         with closing(self.connect()) as db, db:

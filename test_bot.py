@@ -1,10 +1,10 @@
 import asyncio
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as Obj
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord as d
 
@@ -298,7 +298,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_across_servers_and_dms(self):
         for cmd in self.client.tree.get_commands():
-            self.assertEqual(cmd.to_dict(self.client.tree)["contexts"], [0, 1])
+            self.assertEqual(cmd.to_dict(self.client.tree)["contexts"], [0] if cmd.name == "notify" else [0, 1])
         self.click.guild_id = None
         modal = await self.form("/tadd Essay", ["secret note", "", ["Low"]])
         await modal.on_submit(self.click)
@@ -346,6 +346,130 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         db = Store(self.db.path)
         self.assertEqual([r["name"] for r in db.entries(SCOPE, "t")], ["Essay"])
         self.assertEqual([r["message"] for r in db.stale(date(2027, 1, 4))], [7])
+
+    async def test_notify_settings(self):
+        self.click.channel = Obj(type=d.ChannelType.text)
+        self.click.app_permissions = Obj(view_channel=True, send_messages=False)
+        now = datetime(2026, 12, 30, 9)
+        for priority in ("High", "Medium", "Low"):
+            self.db.add(SCOPE, "t", priority, priority, TODAY, task("", "12/31", TODAY))
+        self.assertTrue((await self.command("/notify all")).kwargs["ephemeral"])
+        self.assertFalse(self.db.pending_reminders(now))
+        self.click.app_permissions.send_messages = True
+        for priority, number in (("high", 1), ("medium", 2), ("low", 3)):
+            self.assertTrue((await self.command("/notify " + priority)).kwargs["ephemeral"])
+            rows = self.db.pending_reminders(now)[1, 3, 2]
+            self.assertEqual([row["id"] for row in rows], [number])
+        self.click.guild_id = 4
+        await self.command("/notify all")
+        groups = Store(self.db.path).pending_reminders(now)
+        self.assertEqual(list(groups), [(4, 3, 2)])
+        self.assertEqual(len(groups[4, 3, 2]), 3)
+        await self.command("/notify off")
+        self.click.guild_id = None
+        await self.command("/notify all")
+        self.assertFalse(self.db.pending_reminders(now))
+
+    def test_midnight_and_weekly_reminders(self):
+        self.db.set_notifications(2, 1, 3, "all")
+        self.db.add(SCOPE, "c", "Late", "High", TODAY, event(["Thursday"], "00:15", "01:00", True))
+        self.assertFalse(self.db.pending_reminders(datetime(2026, 12, 30, 23, 14)))
+        items = self.db.pending_reminders(datetime(2026, 12, 30, 23, 15))[1, 3, 2]
+        self.assertEqual([row["occurrence"] for row in items], ["2026-12-31"])
+        self.assertFalse(self.db.pending_reminders(datetime(2026, 12, 31, 0, 15)))
+        self.db.mark_reminded(items)
+        self.assertFalse(Store(self.db.path).pending_reminders(datetime(2026, 12, 31, 0, 5)))
+        self.assertTrue(self.db.pending_reminders(datetime(2027, 1, 6, 23, 15)))
+        self.db.change_event(SCOPE, self.db.entries(SCOPE, "c")[0], date(2027, 1, 7))
+        self.assertFalse(self.db.pending_reminders(datetime(2027, 1, 6, 23, 15)))
+
+    async def test_public_ping_privacy_and_retry(self):
+        self.db.set_notifications(2, 1, 3, "all")
+        self.db.add(SCOPE, "c", "Private", "High", TODAY, event(["Wednesday"], "10:00", "11:00", False))
+        for due in ("12/31", "12/31", "", "12/30"):
+            self.db.add(SCOPE, "t", "Secret", "High", TODAY, task("personal", due, TODAY))
+        self.db.check_task(SCOPE, 3, True)
+        self.assertFalse(self.db.pending_reminders(datetime(2026, 12, 30, 8, 59)))
+        now = datetime(2026, 12, 30, 9)
+        self.assertEqual(len(self.db.pending_reminders(now)[1, 3, 2]), 2)
+        channel = Mock(spec=d.TextChannel)
+        channel.guild.id = 1
+        channel.guild.get_member.return_value = Obj(id=2)
+        channel.permissions_for.return_value.view_channel = True
+        channel.send = AsyncMock(side_effect=[d.Forbidden(Obj(status=403, reason="Denied"), "Denied"), None])
+        self.client.get_channel = Mock(return_value=channel)
+        self.client.wait_until_ready = AsyncMock()
+        with patch("bot.datetime") as clock:
+            clock.now.return_value = now
+            with self.assertLogs("organizer", level="WARNING"):
+                await self.client.reminders()
+            await self.client.reminders()
+            await self.client.reminders()
+        self.assertEqual(channel.send.await_count, 2)
+        call = channel.send.call_args
+        self.assertEqual(call.args[0], "<@2> Upcoming event · `/cal`  •  Task due tomorrow · `/todo`")
+        self.assertEqual(call.kwargs["allowed_mentions"].to_dict(), {"users": [2], "parse": []})
+        self.assertFalse(Store(self.db.path).pending_reminders(now))
+
+    async def test_public_reminder_settings(self):
+        option = self.client.tree.get_command("notify").to_dict(self.client.tree)["options"][0]
+        self.assertEqual(option["name"], "settings")
+        self.click.channel = Obj(type=d.ChannelType.text)
+        self.click.app_permissions = Obj(view_channel=True, send_messages=True)
+        reply = await self.command("/notify public")
+        self.assertTrue(reply.kwargs["ephemeral"])
+        self.assertIn("Everyone here", reply.args[0])
+        self.assertIsNone(self.db.notification_settings(2))
+        prompt = reply.kwargs["view"]
+        self.click.user = Obj(id=5)
+        self.assertFalse(await prompt.interaction_check(self.click))
+        self.click.user = self.msg.author
+        await prompt.cancel.callback(self.click)
+        self.assertIsNone(self.db.notification_settings(2))
+        await self.command("/notify high")
+        prompt = (await self.command("/notify public")).kwargs["view"]
+        self.assertTrue(await prompt.interaction_check(self.click))
+        await prompt.confirm.callback(self.click)
+        self.assertEqual(self.db.notification_settings(2)["importance"], "high")
+        await self.command("/notify low")
+        self.assertTrue(Store(self.db.path).notification_settings(2)["public"])
+        await self.command("/notify private")
+        self.assertFalse(self.db.notification_settings(2)["public"])
+        self.assertEqual(self.db.notification_settings(2)["importance"], "low")
+        prompt = (await self.command("/notify public")).kwargs["view"]
+        await self.command("/notify off")
+        await prompt.confirm.callback(self.click)
+        self.assertIsNone(self.db.notification_settings(2))
+
+    async def test_detailed_reminders(self):
+        self.click.channel = Obj(type=d.ChannelType.text)
+        self.click.app_permissions = Obj(view_channel=True, send_messages=True)
+        prompt = (await self.command("/notify public")).kwargs["view"]
+        await prompt.confirm.callback(self.click)
+        self.assertEqual(self.db.notification_settings(2)["importance"], "all")
+        self.db.add(SCOPE, "c", "Lecture", "High", TODAY, event(["Wednesday"], "10:00", "11:00", True))
+        self.db.add(SCOPE, "t", "Essay", "Low", TODAY, task("hidden notes", "12/31", TODAY))
+        channel = Mock(spec=d.TextChannel)
+        channel.guild.id = 1
+        channel.guild.get_member.return_value = Obj(id=2)
+        channel.permissions_for.return_value.view_channel = True
+        channel.send = AsyncMock()
+        self.client.get_channel = Mock(return_value=channel)
+        self.client.wait_until_ready = AsyncMock()
+        with patch("bot.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 30, 9)
+            await self.client.reminders()
+            message = channel.send.call_args.args[0]
+            for text in ("<@2>", "Lecture", "10 AM", "Essay", "Dec 31", "🔴", "🟢"):
+                self.assertIn(text, message)
+            self.assertNotIn("hidden notes", message)
+            clock.now.return_value = datetime(2027, 1, 6, 9)
+            await self.client.reminders()
+            self.assertIn("Lecture", channel.send.call_args.args[0])
+            await self.command("/notify private")
+            clock.now.return_value = datetime(2027, 1, 13, 9)
+            await self.client.reminders()
+            self.assertEqual(channel.send.call_args.args[0], "<@2> Upcoming event · `/cal`")
 
     async def test_registration(self):
         client = Organizer(self.db, server_commands=False)

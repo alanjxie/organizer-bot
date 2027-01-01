@@ -35,11 +35,22 @@ By default the bot keeps today and the previous seven calendar days. On startup 
 
 Set `EVENT_RETENTION_DAYS` in `.env` before starting the updated bot. Use `0` to clear yesterday and earlier, `7` for the default, `30` for a longer history, or `-1` to disable cleanup. The setting applies to all users. Back up `agenda.sqlite3` while the bot is stopped if you want to preserve older history.
 
+## Server reminders
+
+Use `/notify settings:high` in a server text channel to receive public @mentions for your high-priority items. Choose `medium` or `low` for just that level, `all` for every level, or `off` to stop. Reminders start disabled. Each account has one destination across all servers. Selecting a priority or confirming public alerts elsewhere moves future reminders there. DMs have no reminder command.
+
+The bot needs **View Channel** and **Send Messages** in that channel. The confirmation is private. People in the channel can see your mention and whether you have an upcoming event or a task due tomorrow. By default, titles and descriptions stay private. Use `/cal` or `/todo` for details.
+
+Use `/notify settings:public` and confirm the warning to include titles, priorities, event times and due dates in every channel alert, including items you created in DMs. Task descriptions stay hidden. This keeps your priority filter or defaults to all priorities if alerts are off. Public details stay enabled across restarts, priority changes and channel moves. Use `/notify settings:private` to return to generic channel mentions, or `/notify settings:off` to stop alerts and reset sharing. Neither removes previous posts.
+
+The bot checks once a minute using the host computer's clock. It mentions you one hour before each calendar occurrence and at 9 AM the day before a task is due. Checked and undated tasks are excluded. If the bot comes online late, it can still send a reminder until the event starts or the task's due date begins. Items due for a reminder together appear in one message. The database remembers sent reminders by item and occurrence date across restarts.
+
 ## Commands
 
 | Command | Expected result |
 | --- | --- |
 | `/help` | Show the main commands and priority colors. |
+| `/notify settings:all` | Enable public @mentions in this server text channel. Choose `public` to include details after confirmation, `private` to hide them, or `off` to stop. |
 | `/cadd name:Study group` | Pick a date, select importance (Medium by default), then choose **Once** or **Repeat weekly**. The form preselects the matching weekday. |
 | `/cadd name:Read all_days:true` | Opens setup with All preselected. All includes weekends and overrides individual selections. |
 | `/cal` | See one Monday–Sunday week at a time. Weekly entries show W. The time axis runs from the earliest start to the latest end across all days and pages of the week. Gaps show free time. Overlapping events share the column side by side. Very small blocks have labels below the grid. **Prev Week** and **Next Week** move seven days. **More events** appears when a day has over five entries. **Refresh** keeps the displayed range. |

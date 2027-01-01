@@ -7,6 +7,7 @@ import ssl
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 # aiohttp builds its TLS context at import time. Some macOS Python
 # installations lack the usual OpenSSL certificate bundle.
@@ -22,6 +23,7 @@ from grid import draw_grid, PAGE_SIZE
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("organizer")
+NOTIFY_DESCRIPTION = "Set your public reminder mentions in this channel or turn them off"
 HELP = ("**Calendar**  `/cal` · `/cadd` · `/cedit` · `/cdel` · `/cclear`\n"
         "**Tasks**  `/todo` · `/tadd` · `/tedit` · `/tdel` · `/done` · `/tclear`\n"
         "With `/cadd`, pick a date, then choose Once or Repeat weekly. Jump to a date with `/cal date:06/15`.\n"
@@ -673,6 +675,64 @@ async def failure(interaction):
     await send("Something went wrong. Check your list before retrying.", ephemeral=True)
 
 
+class PublicReminderPrompt(d.ui.View):
+    def __init__(self, interaction, previous):
+        super().__init__(timeout=60)
+        self.owner = interaction.user.id
+        self.guild = interaction.guild_id
+        self.channel = interaction.channel_id
+        self.previous = previous
+
+    async def interaction_check(self, interaction):
+        if (interaction.user.id == self.owner and interaction.guild_id == self.guild
+                and interaction.channel_id == self.channel and not self.is_finished()):
+            return True
+        await interaction.response.send_message("Run /notify to change your own settings.", ephemeral=True)
+        return False
+
+    @d.ui.button(label="I understand · Enable public alerts", style=d.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        self.stop()
+        try:
+            await asyncio.to_thread(interaction.client.store.set_notifications, self.owner,
+                                    self.guild, self.channel, "public", self.previous)
+            text = "Public alerts enabled here. Use `/notify settings:private` to hide details or `off` to stop."
+        except ValueError as exc:
+            text = str(exc)
+        await interaction.response.edit_message(content=text, view=None)
+
+    @d.ui.button(label="Cancel")
+    async def cancel(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(content="Reminder settings unchanged.", view=None)
+
+
+def reminder_messages(owner, items, public):
+    prefix = f"<@{owner}> "
+    if not public:
+        kinds = {item["kind"] for item in items}
+        parts = []
+        if "c" in kinds:
+            parts.append("Upcoming event · `/cal`")
+        if "t" in kinds:
+            parts.append("Task due tomorrow · `/todo`")
+        yield prefix + "  •  ".join(parts), items
+        return
+
+    lines, batch = [], []
+    for item in items:
+        day = date.fromisoformat(item["occurrence"])
+        when = f"{day:%b %d} · {time_range(item)}" if item["kind"] == "c" else f"Due tomorrow · {day:%b %d}"
+        line = f"{LEVELS[item['priority']]} **{safe(item['name'])}** · {when}"
+        if len(prefix + "\n".join(lines + [line])) > 1900:
+            yield prefix + "\n".join(lines), batch
+            lines, batch = [], []
+        lines.append(line)
+        batch.append(item)
+    if batch:
+        yield prefix + "\n".join(lines), batch
+
+
 class Organizer(d.Client):
     def __init__(self, store, *, server_commands=True, retention_days=7):
         intents = d.Intents.none()
@@ -781,9 +841,48 @@ class Organizer(d.Client):
         async def done(interaction: d.Interaction, number: d.app_commands.Range[int, 1]):
             await self.find_task(interaction, "", number, "done")
 
+        if server_commands:
+            @self.tree.command(description=NOTIFY_DESCRIPTION)
+            @d.app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+            @d.app_commands.describe(settings="Choose a priority, show details (public), hide details (private), or stop alerts (off)")
+            async def notify(interaction: d.Interaction,
+                             settings: Literal["high", "medium", "low", "all", "public", "private", "off"]):
+                send = interaction.response.send_message
+                if interaction.guild_id is None:
+                    await send("Use /notify in a server.", ephemeral=True)
+                    return
+                if settings not in ("off", "private") and (not interaction.channel
+                        or interaction.channel.type != d.ChannelType.text
+                        or not interaction.app_permissions.view_channel or not interaction.app_permissions.send_messages):
+                    await send("Choose a server text channel where I have View Channel and Send Messages.", ephemeral=True)
+                    return
+                if settings == "public":
+                    previous = await asyncio.to_thread(self.store.notification_settings, interaction.user.id)
+                    priority = previous["importance"] if previous else "all"
+                    await send(f"**Reveal your {priority} reminders publicly in this channel?** "
+                               "Everyone here will see your event and task titles, priorities, event times and due dates, "
+                               "including items added in DMs. Task descriptions stay hidden. This replaces your previous "
+                               "channel. Details stay public even if you change priorities or channels, until you "
+                               "choose `private` or `off`. Confirm within 60 seconds.",
+                               view=PublicReminderPrompt(interaction, previous), ephemeral=True)
+                    return
+                public = await asyncio.to_thread(self.store.set_notifications, interaction.user.id,
+                                                 interaction.guild_id, interaction.channel_id, settings)
+                if settings == "off":
+                    await send("Your server reminders are off.", ephemeral=True)
+                elif settings == "private":
+                    await send("Details hidden. Active reminders still mention you in the channel.", ephemeral=True)
+                else:
+                    visibility = "Titles and times are public." if public else "Titles and times are hidden."
+                    await send(f"**{settings.title()}** reminders enabled. I'll publicly mention you here "
+                               "one hour before events and at 9 AM the day before tasks are due (bot local time). "
+                               f"{visibility} This replaces your previous channel. Use `/notify settings:off` to stop.",
+                               ephemeral=True)
+
         @self.tree.command(name="help", description="Show organizer commands and priority colors")
         async def show_help(interaction: d.Interaction):
-            await interaction.response.send_message(HELP, ephemeral=True)
+            note = "\n`/notify` · Choose a priority, public details, private details, or off."
+            await interaction.response.send_message(HELP + (note if interaction.guild_id else ""), ephemeral=True)
 
         @self.tree.error
         async def command_error(interaction, error):
@@ -821,6 +920,11 @@ class Organizer(d.Client):
         # Avoid deleting unrelated application commands on a shared bot.
         existing = await self.tree.fetch_commands()
         names = {cmd.name for cmd in self.tree.get_commands()}
+        if not self.intents.guilds:
+            for cmd in existing:
+                if (cmd.type == d.AppCommandType.chat_input and cmd.name == "notify"
+                        and cmd.description == NOTIFY_DESCRIPTION):
+                    await cmd.delete()
         if all(cmd.type == d.AppCommandType.chat_input and cmd.name in names for cmd in existing):
             registered = await self.tree.sync()
         else:
@@ -829,8 +933,11 @@ class Organizer(d.Client):
             registered = await self.tree.fetch_commands()
         logging.getLogger("discord.client").info("Registered commands: %s", ", ".join(
             "/" + cmd.name for cmd in registered if cmd.name in names))
+        if self.intents.guilds:
+            self.reminders.start()
 
     async def close(self):
+        self.reminders.cancel()
         self.refresh.cancel()
         await super().close()
 
@@ -843,6 +950,36 @@ class Organizer(d.Client):
             return await asyncio.to_thread(calendar_view, scope[1], rows, today, target, page, shared)
         self.displayed_tasks[scope] = [row["id"] for row in rows]
         return board(kind, scope[1], rows, today, page, shared)
+
+    @tasks.loop(minutes=1)
+    async def reminders(self):
+        await self.wait_until_ready()
+        try:
+            groups = await asyncio.to_thread(self.store.pending_reminders, datetime.now())
+        except (sqlite3.Error, ValueError):
+            LOG.exception("Could not load reminders")
+            return
+        for (server, channel_id, owner), items in groups.items():
+            channel = self.get_channel(channel_id)
+            if not isinstance(channel, d.TextChannel) or channel.guild.id != server:
+                continue
+            try:
+                member = channel.guild.get_member(owner) or await channel.guild.fetch_member(owner)
+                if not channel.permissions_for(member).view_channel:
+                    continue
+                settings = await asyncio.to_thread(self.store.notification_settings, owner)
+                if not settings or (settings["guild"], settings["channel"]) != (server, channel_id):
+                    continue
+                items = [item for item in items if settings["importance"] in ("all", item["priority"].lower())]
+                if not items:
+                    continue
+                mentions = d.AllowedMentions.none()
+                mentions.users = [member]
+                for message, batch in reminder_messages(owner, items, settings["public"]):
+                    await channel.send(message, allowed_mentions=mentions)
+                    await asyncio.to_thread(self.store.mark_reminded, batch)
+            except (d.HTTPException, sqlite3.Error):
+                LOG.warning("Could not deliver or record reminder in channel %s", channel_id)
 
     @tasks.loop(minutes=5)
     async def refresh(self):
